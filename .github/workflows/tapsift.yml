@@ -1,0 +1,125 @@
+name: TapSift Homebrew
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - Formula/tapsift.rb
+      - .github/workflows/tapsift.yml
+      - scripts/tapsift_ci.py
+      - scripts/test_tapsift_ci.py
+  push:
+    branches: [main, develop]
+    paths:
+      - Formula/tapsift.rb
+      - .github/workflows/tapsift.yml
+      - scripts/tapsift_ci.py
+      - scripts/test_tapsift_ci.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_ANALYTICS: '1'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  inspect:
+    if: github.repository == 'adventures92/homebrew-tap'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      formula: ${{ steps.scope.outputs.formula }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check TapSift scope detection offline
+        run: python3 -m unittest discover -s scripts -p test_tapsift_ci.py
+      - name: Detect the formula and reject its removal
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/tapsift_ci.py --base-sha "$BASE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Record bootstrap status
+        if: steps.scope.outputs.formula == 'false'
+        run: echo 'TapSift has no published formula yet. Installation, audit and brew test are NOT VERIFIED.' >> "$GITHUB_STEP_SUMMARY"
+
+  install:
+    needs: inspect
+    if: needs.inspect.outputs.formula == 'true'
+    name: TapSift / ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Set up Homebrew and the candidate tap
+        id: homebrew
+        uses: Homebrew/actions/setup-homebrew@b4c226ae32acab42c7c2c0745ad224a1e9958022
+        with:
+          stable: true
+          token: ''
+          brew-gh-api-token: ''
+      - name: Verify the checked-out candidate and formula syntax
+        working-directory: ${{ steps.homebrew.outputs.repository-path }}
+        env:
+          TAP_NAME: ${{ steps.homebrew.outputs.tap-name }}
+        run: |
+          set -euo pipefail
+          test "$TAP_NAME" = adventures92/tap
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/tapsift_ci.py
+          brew ruby -- -c Formula/tapsift.rb
+      - name: Audit the TapSift formula
+        working-directory: ${{ steps.homebrew.outputs.repository-path }}
+        run: brew audit --strict --online adventures92/tap/tapsift
+      - name: Install the published archive and verify its checksum
+        id: install
+        working-directory: ${{ steps.homebrew.outputs.repository-path }}
+        run: |
+          set -euo pipefail
+          if brew list --versions adventures92/tap/tapsift >/dev/null 2>&1; then
+            echo 'TapSift is already installed; this runner is not a clean installation check.' >&2
+            exit 1
+          fi
+          brew install adventures92/tap/tapsift
+      - name: Exercise the installed CLI with synthetic evidence
+        working-directory: ${{ steps.homebrew.outputs.repository-path }}
+        run: brew test adventures92/tap/tapsift
+      - name: Uninstall the checked formula
+        working-directory: ${{ steps.homebrew.outputs.repository-path }}
+        if: always() && steps.install.outcome == 'success'
+        run: brew uninstall adventures92/tap/tapsift
+
+  result:
+    name: TapSift Homebrew checks
+    if: always()
+    needs: [inspect, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all applicable checks
+        env:
+          INSPECTION: ${{ needs.inspect.result }}
+          FORMULA: ${{ needs.inspect.outputs.formula }}
+          INSTALLATION: ${{ needs.install.result }}
+        run: |
+          set -euo pipefail
+          test "$INSPECTION" = success
+          if [[ "$FORMULA" == true ]]; then
+            test "$INSTALLATION" = success
+            echo 'TapSift syntax, audit, installation, brew test and uninstall passed on all four native runners.' >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$FORMULA" == false && "$INSTALLATION" == skipped ]]; then
+            echo 'Bootstrap checks passed. TapSift installation is NOT VERIFIED until the first formula PR passes the native matrix.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Unexpected TapSift check state.' >&2
+            exit 1
+          fi
