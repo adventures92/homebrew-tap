@@ -1,7 +1,6 @@
 class Tapsift < Formula
   desc "Inspect mobile logs and bounded debugging evidence in your terminal"
   homepage "https://github.com/adventures92/tapsift"
-  version "0.1.0"
   license "Apache-2.0"
 
   on_macos do
